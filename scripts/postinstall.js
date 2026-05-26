@@ -9,6 +9,13 @@ const path = require('path');
 
 const PACKAGE_ROOT = path.join(__dirname, '..');
 
+// The pre-built trace viewer in dist/ is compiled against this Playwright
+// version. It is only copied onto installs whose minor version matches, since
+// the viewer shares its protocol with the test runner in UI mode and an
+// incompatible viewer breaks the live action display. Rebuild dist/ and bump
+// this when targeting a new Playwright release.
+const BUILT_FOR_PLAYWRIGHT = '1.60.0';
+
 // Colors for console output
 const colors = {
   green: '\x1b[32m',
@@ -63,140 +70,114 @@ function findPlaywrightCore() {
 }
 
 function patchTracingJs(playwrightCorePath) {
-  const tracingPath = path.join(playwrightCorePath, 'lib', 'server', 'trace', 'recorder', 'tracing.js');
-  
-  if (!fs.existsSync(tracingPath)) {
-    log(`  File not found: ${tracingPath}`, 'red');
+  // Playwright 1.60+ bundles the server (including the Tracing class) into a
+  // single lib/coreBundle.js, replacing the old lib/server/.../tracing.js.
+  const bundlePath = path.join(playwrightCorePath, 'lib', 'coreBundle.js');
+
+  if (!fs.existsSync(bundlePath)) {
+    log(`  File not found: ${bundlePath}`, 'red');
     return false;
   }
 
-  let content = fs.readFileSync(tracingPath, 'utf-8');
+  let content = fs.readFileSync(bundlePath, 'utf-8');
 
   // Check if already patched
   if (content.includes('_startWebSocketTracing')) {
-    log('  tracing.js already patched ✓', 'cyan');
+    log('  coreBundle.js already patched ✓', 'cyan');
     return true;
   }
 
-  // 1. Add import for page (for 1.59+) & network module
-  const importMarker = 'module.exports = __toCommonJS(tracing_exports);';
-  const importPage = 'var import_page = require("../../page");';
-  let importPatch = '\nvar import_network = require("../../network");';
-  if (!content.includes(importMarker)) {
-    log(`  Could not find '${importMarker}' marker`, 'red');
-    return false;
-  }
-  if (!content.includes(importPage)) {
-    log('  Could not find import_page import, will also patch it', 'cyan');
-    importPatch = `${importPatch}\n${importPage}`;
-  }
-  content = content.replace(
-    importMarker,
-    `${importMarker}${importPatch}`
-  );
+  // The bundle shares one scope, so BrowserContext, eventsHelper, Page,
+  // WebSocket and monotonicTime are all in scope where Tracing is defined.
 
-  // 2. Add call to _startWebSocketTracing after _snapshotter?.start()
-  // Handle different formatting styles
-  const patterns = [
-    {
-      find: /await this\._snapshotter\?\.start\(\);\s*\n\s*return \{ traceName: this\._state\.traceName \};/,
-      replace: `await this._snapshotter?.start();
-    this._startWebSocketTracing();
-    return { traceName: this._state.traceName };`
-    }
-  ];
-
-  let patched = false;
-  for (const pattern of patterns) {
-    if (pattern.find.test(content)) {
-      content = content.replace(pattern.find, pattern.replace);
-      patched = true;
-      break;
-    }
-  }
-
-  if (!patched) {
+  // 1. Call _startWebSocketTracing when a trace chunk starts.
+  const returnMarker = 'return { traceName: this._state.traceName };';
+  if (!content.includes(returnMarker)) {
     log('  Could not find startChunk return statement', 'red');
     return false;
   }
+  content = content.replace(
+    returnMarker,
+    `this._startWebSocketTracing();
+        ${returnMarker}`
+  );
 
-  // 3. Add WebSocket tracing methods before _allocateNewTraceFile
+  // 2. Add WebSocket tracing methods before _allocateNewTraceFile.
   const wsTracingCode = `
-  _startWebSocketTracing() {
-    if (!(this._context instanceof import_browserContext.BrowserContext))
-      return;
-    for (const page of this._context.pages())
-      this._startWebSocketTracingInPage(page);
-    this._eventListeners.push(
-      import_eventsHelper.eventsHelper.addEventListener(this._context, import_browserContext.BrowserContext.Events.Page, this._startWebSocketTracingInPage.bind(this))
-    );
-  }
-  _startWebSocketTracingInPage(page) {
-    this._eventListeners.push(
-      import_eventsHelper.eventsHelper.addEventListener(page, import_page.Page.Events.WebSocket, (ws) => {
-        this._onWebSocketCreated(ws, page);
-      })
-    );
-  }
-  _onWebSocketCreated(ws, page) {
-    const wsGuid = ws.guid;
-    const event = {
-      type: "websocket-created",
-      wsGuid,
-      timestamp: (0, import_time.monotonicTime)(),
-      url: ws.url(),
-      pageId: page.guid
-    };
-    this._appendTraceEvent(event);
-    const frameListener = (frameEvent, direction) => {
-      const frameTraceEvent = {
-        type: "websocket-frame",
-        wsGuid,
-        timestamp: (0, import_time.monotonicTime)(),
-        opcode: frameEvent.opcode,
-        data: frameEvent.data,
-        direction
-      };
-      this._appendTraceEvent(frameTraceEvent);
-    };
-    this._eventListeners.push(
-      import_eventsHelper.eventsHelper.addEventListener(ws, import_network.WebSocket.Events.FrameSent, (e) => frameListener(e, "sent")),
-      import_eventsHelper.eventsHelper.addEventListener(ws, import_network.WebSocket.Events.FrameReceived, (e) => frameListener(e, "received")),
-      import_eventsHelper.eventsHelper.addEventListener(ws, import_network.WebSocket.Events.SocketError, (error) => {
-        const errorEvent = {
-          type: "websocket-error",
+      _startWebSocketTracing() {
+        if (!(this._context instanceof BrowserContext))
+          return;
+        for (const page of this._context.pages())
+          this._startWebSocketTracingInPage(page);
+        this._eventListeners.push(
+          eventsHelper.addEventListener(this._context, BrowserContext.Events.Page, this._startWebSocketTracingInPage.bind(this))
+        );
+      }
+      _startWebSocketTracingInPage(page) {
+        this._eventListeners.push(
+          eventsHelper.addEventListener(page, Page.Events.WebSocket, (ws) => {
+            this._onWebSocketCreated(ws, page);
+          })
+        );
+      }
+      _onWebSocketCreated(ws, page) {
+        const wsGuid = ws.guid;
+        this._appendTraceEvent({
+          type: "websocket-created",
           wsGuid,
-          timestamp: (0, import_time.monotonicTime)(),
-          error
+          timestamp: monotonicTime(),
+          url: ws.url(),
+          pageId: page.guid
+        });
+        const frameListener = (frameEvent, direction) => {
+          this._appendTraceEvent({
+            type: "websocket-frame",
+            wsGuid,
+            timestamp: monotonicTime(),
+            opcode: frameEvent.opcode,
+            data: frameEvent.data,
+            direction
+          });
         };
-        this._appendTraceEvent(errorEvent);
-      }),
-      import_eventsHelper.eventsHelper.addEventListener(ws, import_network.WebSocket.Events.Close, () => {
-        const closeEvent = {
-          type: "websocket-closed",
-          wsGuid,
-          timestamp: (0, import_time.monotonicTime)()
-        };
-        this._appendTraceEvent(closeEvent);
-      })
-    );
-  }
+        this._eventListeners.push(
+          eventsHelper.addEventListener(ws, WebSocket.Events.FrameSent, (e) => frameListener(e, "sent")),
+          eventsHelper.addEventListener(ws, WebSocket.Events.FrameReceived, (e) => frameListener(e, "received")),
+          eventsHelper.addEventListener(ws, WebSocket.Events.SocketError, (error) => {
+            this._appendTraceEvent({ type: "websocket-error", wsGuid, timestamp: monotonicTime(), error });
+          }),
+          eventsHelper.addEventListener(ws, WebSocket.Events.Close, () => {
+            this._appendTraceEvent({ type: "websocket-closed", wsGuid, timestamp: monotonicTime() });
+          })
+        );
+      }
 `;
 
   const allocateMarker = '_allocateNewTraceFile(state) {';
   if (content.includes(allocateMarker)) {
     content = content.replace(
       allocateMarker,
-      wsTracingCode + '\n  ' + allocateMarker
+      wsTracingCode + '\n      ' + allocateMarker
     );
   } else {
     log('  Could not find _allocateNewTraceFile marker', 'red');
     return false;
   }
 
-  fs.writeFileSync(tracingPath, content, 'utf-8');
-  log('  ✓ Patched tracing.js (WebSocket recording enabled)', 'green');
+  fs.writeFileSync(bundlePath, content, 'utf-8');
+  log('  ✓ Patched coreBundle.js (WebSocket recording enabled)', 'green');
   return true;
+}
+
+function getPlaywrightVersion(playwrightCorePath) {
+  try {
+    return require(path.join(playwrightCorePath, 'package.json')).version;
+  } catch {
+    return null;
+  }
+}
+
+function minor(version) {
+  return version.split('.').slice(0, 2).join('.');
 }
 
 function copyBuiltViewer(playwrightCorePath) {
@@ -204,14 +185,23 @@ function copyBuiltViewer(playwrightCorePath) {
   const prebuiltDir = path.join(PACKAGE_ROOT, 'dist', 'traceViewer');
   const targetDir = path.join(playwrightCorePath, 'lib', 'vite', 'traceViewer');
 
-  if (fs.existsSync(prebuiltDir)) {
-    log('  Copying pre-built trace viewer with WebSocket support...', 'cyan');
-    copyDirRecursive(prebuiltDir, targetDir);
-    log('  ✓ Installed custom trace viewer', 'green');
-    return true;
+  if (!fs.existsSync(prebuiltDir))
+    return false;
+
+  // Only replace the viewer when its version matches the install. UI mode
+  // serves this viewer and talks to it over a version-specific protocol, so an
+  // incompatible viewer breaks the live action display even though tests run.
+  const version = getPlaywrightVersion(playwrightCorePath);
+  if (!version || minor(version) !== minor(BUILT_FOR_PLAYWRIGHT)) {
+    log(`  Trace viewer is built for Playwright ${BUILT_FOR_PLAYWRIGHT}, but found ${version || 'unknown'}.`, 'yellow');
+    log('  Skipping viewer replacement to keep UI mode working; patching the WS filter in place instead.', 'yellow');
+    return false;
   }
-  
-  return false;
+
+  log('  Copying pre-built trace viewer with WebSocket support...', 'cyan');
+  copyDirRecursive(prebuiltDir, targetDir);
+  log('  ✓ Installed custom trace viewer', 'green');
+  return true;
 }
 
 function patchTraceViewerBundle(playwrightCorePath) {

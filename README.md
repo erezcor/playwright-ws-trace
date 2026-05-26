@@ -119,8 +119,15 @@ This package patches Playwright on install:
 
 | Playwright | Status |
 |------------|--------|
-| 1.50.x - 1.58.x | ✅ Tested |
-| 1.40.0+    | ⚠️ Should work |
+| 1.60.x | ✅ Tested (recording + full trace viewer) |
+| Other 1.x | ⚠️ Recording requires the bundled `coreBundle.js` layout; the trace viewer is only replaced when its version matches, otherwise the WS filter is patched in place to keep UI mode working |
+
+The pre-built trace viewer is compiled against the Playwright version in
+`BUILT_FOR_PLAYWRIGHT` (`scripts/postinstall.js`). It is only copied onto
+installs whose minor version matches, because UI mode serves this viewer over a
+version-specific protocol and a mismatched viewer breaks the live action
+display. Rebuild `dist/` and bump that constant to track a new Playwright
+release.
 
 ## After Playwright Updates
 
